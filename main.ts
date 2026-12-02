@@ -1,23 +1,10 @@
-// Nonogram solver: DP line solving + propagation + probing + backtracking.
-// Deterministic: all work is budgeted by puzzle size (work counter), never
-// by the clock, so the two grading executions produce identical output.
-// Node 22, erasable TypeScript (plain JS with type annotations stripped).
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-// Cell states: 0 = unknown, 1 = filled, 2 = empty.
 const UNKNOWN = 0;
 const FILLED = 1;
 const EMPTY = 2;
 
-// ---------------------------------------------------------------------------
-// Line analysis. For a clue (block lengths) and the known cells of a line of
-// length n, compute which cells are forced, using forward/backward DP.
-// pref[i][j] = first j blocks fit inside the first i cells.
-// suff[i][j] = blocks j..k fit inside cells [i..n) (j = k+1 means none left).
-// Prefix sums make "segment is fillable / is emptiable" O(1).
-// Scratch buffers are allocated once per solver and reused.
-// ---------------------------------------------------------------------------
 class LineSolver {
   constructor(maxN, maxK) {
     this.maxN = maxN;
@@ -30,8 +17,6 @@ class LineSolver {
     this.fillMark = new Int32Array(maxN + 1);
   }
 
-  // Returns Int8Array view (length n) of forced cells (-1/1/2), or null on
-  // contradiction. The returned view is reused on the next call.
   analyze(clue, known, n) {
     const k = clue.length;
     const W = k + 1;
@@ -82,10 +67,6 @@ class LineSolver {
     }
 
     const forced = this.forced;
-    // canEmpty[c]: some split of the blocks leaves cell c empty.
-    // canFill[c]: some block covers cell c in some placement. The latter is
-    // computed with a difference array: every valid block start marks its
-    // span once, so each (block, start) pair is handled a single time.
     const fillMark = this.fillMark;
     fillMark.fill(0, 0, n + 1);
     for (let j = 1; j <= k; j++) {
@@ -119,19 +100,12 @@ class LineSolver {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Puzzle solver
-// ---------------------------------------------------------------------------
 class Solver {
   constructor(W, H, rowClues, colClues) {
     this.W = W; this.H = H;
     this.rowClues = rowClues; this.colClues = colClues;
     this.grid = new Uint8Array(W * H);
     this.work = 0; // deterministic work counter (line analyses + trials)
-    // Per-puzzle work cap. The puzzles this search can solve need at most
-    // ~91k (the hardest solvable practice puzzle); the 60-70 tier does not
-    // solve at any budget this wall allows, so it gets a smaller cap and
-    // the whole 10-puzzle set finishes well inside the 60s wall (~20s).
     this.workCap = Math.max(W, H) > 50 ? 90000 : 400000;
     let maxK = 0;
     for (const c of rowClues.concat(colClues)) if (c.length > maxK) maxK = c.length;
@@ -141,9 +115,6 @@ class Solver {
     this.colsDirty = new Uint8Array(W);
   }
 
-  // Propagate line solving to a fixed point, starting from the dirty lines
-  // given (all lines when full=true). Mutates g. Returns false on
-  // contradiction. g may be left partially updated on false.
   propagate(g, full) {
     const { W, H, ls, line } = this;
     const rowsDirty = this.rowsDirty, colsDirty = this.colsDirty;
@@ -183,7 +154,6 @@ class Solver {
     return true;
   }
 
-  // Mark only the row/col of one cell dirty, then propagate.
   propagateFrom(g, r, c) {
     this.rowsDirty.fill(0); this.colsDirty.fill(0);
     this.rowsDirty[r] = 1; this.colsDirty[c] = 1;
@@ -201,15 +171,6 @@ class Solver {
     return n;
   }
 
-  // Probing: for each unknown cell, try both values with propagation.
-  // - If one value contradicts, the other is forced, and the whole
-  //   propagated trial grid is adopted (every cell it forced is a valid
-  //   deduction under that value).
-  // - If neither contradicts, the cells both trials force to the same
-  //   value are forced outright (they hold in every solution).
-  // Repeats until a full pass forces nothing. Returns the solved grid,
-  // the (possibly improved) grid, or null on contradiction / work
-  // exhaustion.
   probe(g) {
     const { W, H } = this;
     let changed = true;
@@ -219,13 +180,11 @@ class Solver {
         if (g[idx] !== UNKNOWN) continue;
         if (this.work > this.workCap) return null;
         const r = (idx / W) | 0, c = idx % W;
-        // Trial FILLED.
         const tF = g.slice();
         tF[idx] = FILLED;
         this.work++;
         const okF = this.propagateFrom(tF, r, c);
         if (okF && this.isSolved(tF)) return tF;
-        // Trial EMPTY.
         const tE = g.slice();
         tE[idx] = EMPTY;
         this.work++;
@@ -234,7 +193,6 @@ class Solver {
         if (!okF && !okE) return null; // both contradict: no solution here
         if (!okF) { g.set(tE); changed = true; continue; }
         if (!okE) { g.set(tF); changed = true; continue; }
-        // Intersection: cells forced the same way by both trials.
         let any = false;
         for (let i = 0; i < g.length; i++) {
           if (g[i] === UNKNOWN && tF[i] !== UNKNOWN && tF[i] === tE[i]) {
@@ -252,9 +210,6 @@ class Solver {
     return g;
   }
 
-  // Pick the branch cell: the first unknown cell of the line (row or
-  // column) with the fewest unknown cells. Concentrating guesses in one
-  // line collapses it fastest.
   pickBranchCell(g) {
     const { W, H } = this;
     let best = -1, bestN = Infinity;
@@ -297,9 +252,6 @@ class Solver {
   }
 }
 
-// ---------------------------------------------------------------------------
-// I/O: one run answers every instance in the input dir.
-// ---------------------------------------------------------------------------
 function parsePuzzle(text) {
   const raw = text.split('\n');
   const first = raw[0].trim().split(/\s+/).map(Number);
@@ -307,7 +259,6 @@ function parsePuzzle(text) {
   const clues = [];
   for (let i = 1; i < raw.length && clues.length < H + W; i++) {
     const t = raw[i].trim();
-    // An empty line's clue is written "0" by the generator.
     clues.push(t === '' || t === '0' ? [] : t.split(/\s+/).map(Number));
   }
   while (clues.length < H + W) clues.push([]);
